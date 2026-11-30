@@ -3,6 +3,9 @@ import streamlit as st
 from forms.kiem_dich import show as show_kiem_dich
 from forms.bao_quan import show as show_bao_quan
 from forms.execution_followup import show as show_execution_followup
+from forms.Warehouse_agreement import (
+    show as show_warehouse_agreement,
+)
 FORMS = {
     "Mẫu CV KIỂM DỊCH ADM":
         show_kiem_dich,
@@ -10,7 +13,9 @@ FORMS = {
     "Mẫu CV bảo quản hàng":
         show_bao_quan,
     "Mẫu CV UQ DLy KDich ADM":
-       show_execution_followup
+       show_execution_followup,
+    "Thỏa thuận mượn kho": 
+       show_warehouse_agreement
 }
 
 st.set_page_config(

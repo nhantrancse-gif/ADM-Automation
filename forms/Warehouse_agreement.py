@@ -1,3 +1,6 @@
+from datetime import date, timedelta
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 import re
@@ -9,669 +12,408 @@ from docx import Document
 
 
 SHEET_NAME = "Master customer"
-
-COLUMN_COMPANY_NAME = "Company Name"
-COLUMN_TAX_ID = "Tax ID"
-COLUMN_PHONE = "Phone"
-COLUMN_ADDRESS = "Vietnamese Full Address"
-
-REQUIRED_COLUMNS = [
-    COLUMN_COMPANY_NAME,
-    COLUMN_TAX_ID,
-    COLUMN_PHONE,
-    COLUMN_ADDRESS,
-]
-
-
-# Nếu muốn dùng một file Word cố định đặt trong project,
-# hãy đặt file vào thư mục templates và khai báo đường dẫn tại đây.
 DEFAULT_TEMPLATE_PATH = Path("templates/warehouse_agreement_template.docx")
+CUSTOMER_COLUMNS = [
+    "Company ID", "Company Name", "Tax ID", "Phone", "Vietnamese Full Address"
+]
+WAREHOUSE_COLUMNS = ["Warehouse", "English Address State", "Area (m2)"]
+REQUIRED_COLUMNS = CUSTOMER_COLUMNS + WAREHOUSE_COLUMNS
+COMMODITIES = {
+    "SBM": "Khô dầu đậu nành",
+    "Corn": "Bắp hạt xá",
+    "Wheat": "Lúa mì",
+    "CGM": "Bột gluten ngô",
+    "Canola Meal": "Khô dầu hạt cải",
+}
+PLACEHOLDERS = [
+    "COMPANY_NAME", "TAX_ID", "PHONE", "ADDRESS",
+    "WAREHOUSE_ADDRESS", "WAREHOUSE_AREA", "BORROW_DAYS",
+    "BORROW_DAYS_TEXT", "START_DATE", "END_DATE", "HANDOVER_DATE",
+    "QUANTITY", "COMMODITY", "CONTRACT_NO", "CONTRACT_DATE"
+]
+REPEATED_FIELDS = ["QUANTITY", "COMMODITY", "CONTRACT_NO", "CONTRACT_DATE"]
 
 
-def clean_text(value) -> str:
-    """
-    Chuyển dữ liệu Excel thành chuỗi sạch.
-
-    Xử lý:
-    - NaN thành chuỗi rỗng.
-    - Loại bỏ khoảng trắng thừa.
-    - Loại bỏ .0 ở cuối nếu Excel đọc số thành float.
-    """
+def clean_text(value):
     if value is None or pd.isna(value):
         return ""
-
-    text = str(value).strip()
-
-    if re.fullmatch(r"-?\d+\.0", text):
-        text = text[:-2]
-
-    return text
+    value = str(value).strip()
+    return re.sub(r"(?<=\d)\.0$", "", value) if re.fullmatch(r"-?\d+\.0", value) else value
 
 
-def normalize_column_name(value: str) -> str:
-    """
-    Chuẩn hóa tên cột để tìm cột không phân biệt:
-    - Chữ hoa/chữ thường.
-    - Khoảng trắng thừa.
-    - Ký tự xuống dòng.
-    """
-    value = clean_text(value)
-    value = value.replace("\n", " ")
-    value = re.sub(r"\s+", " ", value)
-
-    return value.casefold()
+def normalize_column_name(value):
+    return re.sub(r"\s+", " ", clean_text(value)).casefold()
 
 
-def normalize_search_text(value: str) -> str:
-    """
-    Chuẩn hóa dữ liệu để tìm kiếm không phân biệt dấu tiếng Việt.
-    """
-    value = clean_text(value).casefold()
-
-    value = unicodedata.normalize("NFD", value)
-    value = "".join(
-        character
-        for character in value
-        if unicodedata.category(character) != "Mn"
-    )
-
-    value = value.replace("đ", "d")
-    value = re.sub(r"\s+", " ", value)
-
-    return value.strip()
+def normalize_search_text(value):
+    value = unicodedata.normalize("NFD", clean_text(value).casefold())
+    value = "".join(c for c in value if unicodedata.category(c) != "Mn")
+    return re.sub(r"\s+", " ", value.replace("đ", "d")).strip()
 
 
-def find_required_columns(dataframe: pd.DataFrame) -> dict:
-    """
-    Tìm tên cột thực tế trong Excel dựa trên tên cột yêu cầu.
-    """
-    actual_columns = {
-        normalize_column_name(column): column
-        for column in dataframe.columns
-    }
-
-    column_mapping = {}
-    missing_columns = []
-
-    for required_column in REQUIRED_COLUMNS:
-        normalized_required_column = normalize_column_name(required_column)
-
-        if normalized_required_column in actual_columns:
-            column_mapping[required_column] = actual_columns[
-                normalized_required_column
-            ]
-        else:
-            missing_columns.append(required_column)
-
-    if missing_columns:
-        raise ValueError(
-            "Không tìm thấy các cột bắt buộc trong sheet "
-            f"'{SHEET_NAME}': {', '.join(missing_columns)}"
-        )
-
-    return column_mapping
+def find_required_columns(dataframe):
+    actual = {normalize_column_name(c): c for c in dataframe.columns}
+    missing = [c for c in REQUIRED_COLUMNS if normalize_column_name(c) not in actual]
+    if missing:
+        raise ValueError(f"Sheet '{SHEET_NAME}' thiếu cột: {', '.join(missing)}")
+    return {c: actual[normalize_column_name(c)] for c in REQUIRED_COLUMNS}
 
 
 @st.cache_data(show_spinner=False)
-def read_customer_master(file_bytes: bytes) -> pd.DataFrame:
-    """
-    Đọc sheet Master customer từ file Excel người dùng upload.
-
-    dtype=str giúp giữ nguyên:
-    - Mã số thuế có số 0 ở đầu.
-    - Số điện thoại.
-    - Company ID.
-    """
-    dataframe = pd.read_excel(
-        BytesIO(file_bytes),
-        sheet_name=SHEET_NAME,
-        dtype=str,
-        engine="openpyxl",
+def read_customer_master(file_bytes):
+    df = pd.read_excel(BytesIO(file_bytes), sheet_name=SHEET_NAME,
+                       dtype=str, engine="openpyxl")
+    mapping = find_required_columns(df)
+    data = pd.DataFrame({c: df[mapping[c]].map(clean_text) for c in REQUIRED_COLUMNS})
+    data["Excel Row"] = df.index + 2
+    data = data[data["Company Name"] != ""].copy()
+    # Company ID là khóa chính; không nhóm các pháp nhân chỉ vì trùng tên.
+    data["_customer_key"] = data.apply(
+        lambda r: ("id:" + r["Company ID"].casefold()) if r["Company ID"]
+        else ("tax:" + r["Tax ID"] + "|" + normalize_search_text(r["Company Name"]))
+        if r["Tax ID"] else ("row:" + str(r["Excel Row"])), axis=1
     )
-
-    dataframe.columns = [
-        clean_text(column)
-        for column in dataframe.columns
-    ]
-
-    dataframe = dataframe.dropna(how="all").copy()
-
-    column_mapping = find_required_columns(dataframe)
-
-    result = pd.DataFrame(
-        {
-            "Company Name": dataframe[
-                column_mapping[COLUMN_COMPANY_NAME]
-            ].map(clean_text),
-
-            "Tax ID": dataframe[
-                column_mapping[COLUMN_TAX_ID]
-            ].map(clean_text),
-
-            "Phone": dataframe[
-                column_mapping[COLUMN_PHONE]
-            ].map(clean_text),
-
-            "Vietnamese Full Address": dataframe[
-                column_mapping[COLUMN_ADDRESS]
-            ].map(clean_text),
-        }
-    )
-
-    # Bỏ những dòng hoàn toàn không có tên công ty.
-    result = result[
-        result["Company Name"].str.strip() != ""
-    ].copy()
-
-    result = result.reset_index(drop=True)
-
-    # Lưu số dòng Excel để người dùng dễ kiểm tra.
-    # Dòng dữ liệu bắt đầu từ dòng 2 vì dòng 1 là header.
-    result["Excel Row"] = result.index + 2
-
-    # Tạo cột tìm kiếm nội bộ.
-    result["_search_text"] = (
-        result["Company Name"]
-        + " "
-        + result["Tax ID"]
-        + " "
-        + result["Phone"]
-        + " "
-        + result["Vietnamese Full Address"]
-    ).map(normalize_search_text)
-
-    return result
+    # MST Việt Nam có 10 chữ số. Excel đang lưu một số MST mất số 0 đầu.
+    # Không tự suy đoán cho các công ty nước ngoài; giữ dữ liệu nguồn.
+    return data.reset_index(drop=True)
 
 
-def set_paragraph_text(paragraph, new_text: str) -> None:
-    """
-    Thay toàn bộ nội dung paragraph nhưng cố gắng giữ formatting
-    của run đầu tiên.
-
-    Hàm này dùng khi placeholder bị Word chia thành nhiều run.
-    """
-    if paragraph.runs:
-        first_run = paragraph.runs[0]
-        first_run.text = new_text
-
-        for run in paragraph.runs[1:]:
-            run.text = ""
-    else:
-        paragraph.add_run(new_text)
+def first_nonempty(series):
+    return next((clean_text(v) for v in series if clean_text(v)), "")
 
 
-def replace_placeholders_in_paragraph(
-    paragraph,
-    replacements: dict,
-) -> None:
-    """
-    Thay placeholder trong một paragraph.
-
-    Xử lý được cả trường hợp Word chia placeholder thành nhiều run.
-    """
-    original_text = paragraph.text
-
-    if not original_text:
-        return
-
-    new_text = original_text
-
-    for placeholder, replacement_value in replacements.items():
-        new_text = new_text.replace(
-            placeholder,
-            replacement_value,
-        )
-
-    if new_text == original_text:
-        return
-
-    # Trường hợp đơn giản: placeholder nằm hoàn toàn trong một run.
-    # Cách này giữ formatting tốt nhất.
-    replaced_in_runs = False
-
-    for run in paragraph.runs:
-        run_original_text = run.text
-        run_new_text = run_original_text
-
-        for placeholder, replacement_value in replacements.items():
-            run_new_text = run_new_text.replace(
-                placeholder,
-                replacement_value,
-            )
-
-        if run_new_text != run_original_text:
-            run.text = run_new_text
-            replaced_in_runs = True
-
-    # Nếu placeholder bị chia thành nhiều run,
-    # nội dung sau khi thay trong từng run vẫn không đúng.
-    current_text = paragraph.text
-
-    if current_text != new_text:
-        set_paragraph_text(paragraph, new_text)
-
-    elif not replaced_in_runs:
-        set_paragraph_text(paragraph, new_text)
+def build_customer_index(data):
+    records = []
+    for key, rows in data.groupby("_customer_key", sort=False):
+        record = {c: first_nonempty(rows[c]) for c in CUSTOMER_COLUMNS}
+        record["_customer_key"] = key
+        record["_search_text"] = normalize_search_text(" ".join(
+            str(v) for c in CUSTOMER_COLUMNS + WAREHOUSE_COLUMNS for v in rows[c]
+        ))
+        records.append(record)
+    return pd.DataFrame(records).set_index("_customer_key", drop=False) if records else pd.DataFrame()
 
 
-def replace_placeholders_in_table(
-    table,
-    replacements: dict,
-) -> None:
-    """
-    Thay placeholder trong bảng Word, bao gồm cả bảng lồng nhau.
-    """
-    for row in table.rows:
-        for cell in row.cells:
-            for paragraph in cell.paragraphs:
-                replace_placeholders_in_paragraph(
-                    paragraph,
-                    replacements,
-                )
-
-            for nested_table in cell.tables:
-                replace_placeholders_in_table(
-                    nested_table,
-                    replacements,
-                )
+def get_warehouses(data, customer_key):
+    rows = data[data["_customer_key"] == customer_key].copy()
+    # English Address State cũng chứa tỉnh/bang thông thường ở các dòng
+    # không có kho. Chỉ lấy dòng có Warehouse hoặc diện tích kho.
+    rows = rows[(rows["Warehouse"] != "") | (rows["Area (m2)"] != "")]
+    rows = rows.drop_duplicates(subset=WAREHOUSE_COLUMNS)
+    return rows.set_index("Excel Row", drop=False)
 
 
-def replace_placeholders_in_document(
-    document: Document,
-    replacements: dict,
-) -> None:
-    """
-    Thay placeholder toàn bộ file Word:
-    - Nội dung chính.
-    - Bảng.
-    - Header.
-    - Footer.
-    """
-    # Nội dung chính.
-    for paragraph in document.paragraphs:
-        replace_placeholders_in_paragraph(
-            paragraph,
-            replacements,
-        )
+def positive_decimal(value, field):
+    value = clean_text(value)
+    try:
+        number = Decimal(value.replace(",", "."))
+        if not number.is_finite() or number <= 0:
+            raise ValueError
+    except (InvalidOperation, ValueError):
+        raise ValueError(f"{field} phải là số lớn hơn 0. Không nhập dấu phân cách hàng nghìn.")
+    return number
 
-    for table in document.tables:
-        replace_placeholders_in_table(
-            table,
-            replacements,
-        )
 
-    # Header và footer của từng section.
+def format_number(value):
+    number = Decimal(str(value))
+    return format(number, "f").rstrip("0").rstrip(".") if number != number.to_integral_value() else format(number.quantize(Decimal(1)), "f")
+
+
+def number_to_vietnamese(n):
+    digits = ("không", "một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín")
+    n = int(n)
+    if n < 0 or n > 9999:
+        raise ValueError("Thời hạn phải từ 0 đến 9999 ngày.")
+    if n < 10:
+        return digits[n]
+    if n < 100:
+        tens, units = divmod(n, 10)
+        text = "mười" if tens == 1 else digits[tens] + " mươi"
+        if units:
+            text += " " + ("mốt" if units == 1 and tens > 1 else "lăm" if units == 5 else digits[units])
+        return text
+    if n < 1000:
+        hundreds, rest = divmod(n, 100)
+        return digits[hundreds] + " trăm" + ((" lẻ " + digits[rest]) if 0 < rest < 10 else (" " + number_to_vietnamese(rest)) if rest else "")
+    thousands, rest = divmod(n, 1000)
+    text = digits[thousands] + " nghìn"
+    if rest:
+        text += " " + (("không trăm lẻ " + digits[rest]) if rest < 10 else ("không trăm " + number_to_vietnamese(rest)) if rest < 100 else number_to_vietnamese(rest))
+    return text
+
+
+def uppercase_contract():
+    st.session_state["warehouse_contract_no"] = st.session_state.get("warehouse_contract_no", "").strip().upper()
+
+
+def format_date(value):
+    return value.strftime("%d/%m/%Y")
+
+
+def iter_document_paragraphs(document):
+    # Duyệt cả bảng lồng nhau và header/footer, tránh lặp ở ô merge.
+    seen = set()
+    def walk(container):
+        for p in container.paragraphs:
+            if p._p not in seen:
+                seen.add(p._p)
+                yield p
+        for table in container.tables:
+            for row in table.rows:
+                for cell in row.cells:
+                    yield from walk(cell)
+    yield from walk(document)
     for section in document.sections:
-        for paragraph in section.header.paragraphs:
-            replace_placeholders_in_paragraph(
-                paragraph,
-                replacements,
-            )
-
-        for table in section.header.tables:
-            replace_placeholders_in_table(
-                table,
-                replacements,
-            )
-
-        for paragraph in section.footer.paragraphs:
-            replace_placeholders_in_paragraph(
-                paragraph,
-                replacements,
-            )
-
-        for table in section.footer.tables:
-            replace_placeholders_in_table(
-                table,
-                replacements,
-            )
+        for part in (section.header, section.first_page_header, section.even_page_header,
+                     section.footer, section.first_page_footer, section.even_page_footer):
+            if not part.is_linked_to_previous:
+                yield from walk(part)
 
 
-def generate_warehouse_agreement(
-    template_bytes: bytes,
-    customer: dict,
-) -> bytes:
-    """
-    Điền thông tin customer vào file Word mẫu và trả về DOCX bytes.
-    """
-    document = Document(BytesIO(template_bytes))
+def replace_placeholders_in_paragraph(paragraph, replacements):
+    # Chỉ sửa các run giao với placeholder, giữ nguyên formatting lân cận.
+    runs = paragraph.runs
+    original = "".join(r.text for r in runs)
+    if not original or not replacements:
+        return
+    pattern = re.compile("|".join(re.escape(k) for k in sorted(replacements, key=len, reverse=True)))
+    matches = list(pattern.finditer(original))
+    if not matches:
+        return
+    spans = []
+    offset = 0
+    for run in runs:
+        spans.append((offset, offset + len(run.text)))
+        offset += len(run.text)
+    for match in reversed(matches):
+        start, end = match.span()
+        first = next(i for i, (a, b) in enumerate(spans) if a <= start < b)
+        last = next(i for i, (a, b) in enumerate(spans) if a < end <= b)
+        left = start - spans[first][0]
+        right = end - spans[last][0]
+        replacement = replacements[match.group()]
+        if first == last:
+            text = runs[first].text
+            runs[first].text = text[:left] + replacement + text[right:]
+        else:
+            runs[first].text = runs[first].text[:left] + replacement
+            for i in range(first + 1, last):
+                runs[i].text = ""
+            runs[last].text = runs[last].text[right:]
 
-    replacements = {
-        "{{COMPANY_NAME}}": clean_text(
-            customer.get("Company Name")
-        ),
-        "{{TAX_ID}}": clean_text(
-            customer.get("Tax ID")
-        ),
-        "{{PHONE}}": clean_text(
-            customer.get("Phone")
-        ),
-        "{{ADDRESS}}": clean_text(
-            customer.get("Vietnamese Full Address")
-        ),
+
+def make_replacements(customer, agreement):
+    return {
+        "{{COMPANY_NAME}}": clean_text(customer.get("Company Name")),
+        "{{TAX_ID}}": clean_text(customer.get("Tax ID")),
+        "{{PHONE}}": clean_text(customer.get("Phone")),
+        "{{ADDRESS}}": clean_text(customer.get("Vietnamese Full Address")),
+        "{{WAREHOUSE_NAME}}": agreement["warehouse_name"],
+        "{{WAREHOUSE_ADDRESS}}": agreement["warehouse_address"],
+        "{{WAREHOUSE_AREA}}": format_number(agreement["warehouse_area"]),
+        "{{BORROW_DAYS}}": str(agreement["borrow_days"]),
+        "{{BORROW_DAYS_TEXT}}": number_to_vietnamese(agreement["borrow_days"]),
+        "{{START_DATE}}": format_date(agreement["start_date"]),
+        "{{END_DATE}}": format_date(agreement["start_date"] + timedelta(days=agreement["borrow_days"])),
+        "{{HANDOVER_DATE}}": format_date(agreement["handover_date"]),
+        "{{QUANTITY}}": format_number(agreement["quantity"]),
+        "{{COMMODITY}}": COMMODITIES[agreement["commodity"]],
+        "{{CONTRACT_NO}}": agreement["contract_no"].strip().upper(),
+        "{{CONTRACT_DATE}}": format_date(agreement["contract_date"]),
     }
 
-    replace_placeholders_in_document(
-        document,
-        replacements,
-    )
 
+def generate_warehouse_agreement(template_bytes, customer, agreement):
+    document = Document(BytesIO(template_bytes))
+    replacements = make_replacements(customer, agreement)
+    paragraphs = list(iter_document_paragraphs(document))
+    text = "\n".join("".join(r.text for r in p.runs) for p in paragraphs)
+    missing = ["{{" + name + "}}" for name in PLACEHOLDERS if "{{" + name + "}}" not in text]
+    repeated_missing = ["{{" + name + "}}" for name in REPEATED_FIELDS if text.count("{{" + name + "}}") < 2]
+    if missing or repeated_missing:
+        errors = []
+        if missing:
+            errors.append("Thiếu placeholder: " + ", ".join(missing))
+        if repeated_missing:
+            errors.append("Các placeholder sau cần xuất hiện ở cả Điều 2.3 và Điều 5.1: " + ", ".join(repeated_missing))
+        raise ValueError("Word mẫu chưa được cập nhật. " + " | ".join(errors))
+    for paragraph in paragraphs:
+        replace_placeholders_in_paragraph(paragraph, replacements)
+    remaining = re.findall(r"\{\{[^{}\n]+\}\}", "\n".join(p.text for p in paragraphs))
+    if remaining:
+        raise ValueError("Word còn placeholder chưa điền: " + ", ".join(sorted(set(remaining))))
     output = BytesIO()
     document.save(output)
-    output.seek(0)
-
     return output.getvalue()
 
 
-def safe_filename(value: str) -> str:
-    """
-    Tạo tên file an toàn, không chứa ký tự cấm của Windows.
-    """
-    value = clean_text(value)
-
-    invalid_characters = r'[<>:"/\\|?*]'
-    value = re.sub(invalid_characters, "_", value)
-    value = re.sub(r"\s+", " ", value).strip()
-    value = value.rstrip(".")
-
-    if not value:
-        value = "Customer"
-
-    return value[:100]
+def safe_filename(value):
+    value = re.sub(r'[<>:"/\\|?*]', "_", clean_text(value))
+    return re.sub(r"\s+", " ", value).strip().rstrip(".")[:100] or "Customer"
 
 
-def load_default_template() -> bytes | None:
-    """
-    Đọc template cố định trong project nếu file tồn tại.
-    """
-    if DEFAULT_TEMPLATE_PATH.exists():
-        return DEFAULT_TEMPLATE_PATH.read_bytes()
-
-    return None
+def load_default_template():
+    return DEFAULT_TEMPLATE_PATH.read_bytes() if DEFAULT_TEMPLATE_PATH.exists() else None
 
 
 def show():
     st.title("Tạo thỏa thuận mượn kho")
-
-    st.info(
-        "Upload file master customer, chọn customer cần điền, "
-        "sau đó xuất file Word hoàn chỉnh."
-    )
-
     st.markdown("### 1. Upload file master customer")
-
-    master_file = st.file_uploader(
-        "Chọn file CustomerLocations",
-        type=["xlsx", "xlsm"],
-        key="warehouse_customer_master",
-        help=(
-            "Hệ thống sẽ đọc dữ liệu từ sheet "
-            f"'{SHEET_NAME}'."
-        ),
-    )
-
+    master_file = st.file_uploader("Chọn file CustomerLocations", type=["xlsx", "xlsm"],
+                                   key="warehouse_customer_master")
     if master_file is None:
         st.warning("Vui lòng upload file Excel master customer.")
         return
-
+    master_bytes = master_file.getvalue()
+    master_key = sha256(master_bytes).hexdigest()[:12]
     try:
-        customer_dataframe = read_customer_master(
-            master_file.getvalue()
-        )
-    except ValueError as error:
-        st.error(str(error))
-        return
+        data = read_customer_master(master_bytes)
+        customers = build_customer_index(data)
     except Exception as error:
-        st.error(
-            "Không đọc được file Excel. "
-            "Vui lòng kiểm tra file có đúng định dạng và có sheet "
-            f"'{SHEET_NAME}' hay không."
-        )
-
-        with st.expander("Xem chi tiết lỗi"):
-            st.exception(error)
-
+        st.error(f"Không đọc được Excel: {error}")
         return
-
-    if customer_dataframe.empty:
-        st.warning(
-            f"Sheet '{SHEET_NAME}' không có customer hợp lệ."
-        )
+    if customers.empty:
+        st.warning("Không có customer hợp lệ.")
         return
-
-    st.success(
-        f"Đã đọc {len(customer_dataframe):,} customer "
-        f"từ sheet '{SHEET_NAME}'."
-    )
+    st.success(f"Đã đọc {len(customers):,} customer từ {len(data):,} dòng Excel.")
 
     st.markdown("### 2. Tìm và chọn customer")
-
-    search_keyword = st.text_input(
-        "Tìm theo tên công ty, mã số thuế, số điện thoại hoặc địa chỉ",
-        placeholder="Ví dụ: Sinh Hóa, 0101298907...",
-        key="warehouse_customer_search",
-    )
-
-    filtered_dataframe = customer_dataframe.copy()
-
-    if search_keyword.strip():
-        normalized_keyword = normalize_search_text(search_keyword)
-
-        filtered_dataframe = filtered_dataframe[
-            filtered_dataframe["_search_text"].str.contains(
-                normalized_keyword,
-                na=False,
-                regex=False,
-            )
-        ].copy()
-
-    if filtered_dataframe.empty:
+    query = st.text_input("Tìm theo tên công ty, mã số thuế, số điện thoại, địa chỉ hoặc kho",
+                          placeholder="Ví dụ: Sinh Hóa, Đồng Nai...", key="warehouse_customer_search")
+    filtered = customers
+    if query.strip():
+        filtered = customers[customers["_search_text"].str.contains(normalize_search_text(query), regex=False, na=False)]
+    if filtered.empty:
         st.warning("Không tìm thấy customer phù hợp.")
         return
+    st.caption(f"Tìm thấy {len(filtered):,} customer" + (" — hiển thị 500 kết quả đầu tiên." if len(filtered) > 500 else "."))
+    def format_customer(key):
+        row = customers.loc[key]
+        return f"{row['Company Name']} | MST: {row['Tax ID'] or 'Chưa có'} | {row['Company ID']}"
+    customer_key = st.selectbox("Chọn customer", filtered.head(500).index.tolist(),
+                               format_func=format_customer, key=f"warehouse_customer_{master_key}")
+    customer = customers.loc[customer_key].to_dict()
+    customer_widget_key = sha256(f"{master_key}:{customer_key}".encode()).hexdigest()[:16]
+    st.markdown("#### Thông tin Bên A")
+    left, right = st.columns(2)
+    with left:
+        st.text_input("Tên Bên A", value=customer["Company Name"], disabled=True)
+        st.text_input("Mã số thuế", value=customer["Tax ID"], disabled=True)
+    with right:
+        st.text_input("Số điện thoại", value=customer["Phone"], disabled=True)
+        st.text_area("Địa chỉ công ty", value=customer["Vietnamese Full Address"], disabled=True, height=100)
 
-    if len(filtered_dataframe) > 500:
-        st.caption(
-            f"Tìm thấy {len(filtered_dataframe):,} customer. "
-            "Danh sách đang hiển thị 500 kết quả đầu tiên. "
-            "Hãy nhập thêm từ khóa để thu hẹp kết quả."
-        )
-
-        filtered_dataframe = filtered_dataframe.head(500)
-
-    customer_indexes = filtered_dataframe.index.tolist()
-
-    def format_customer_option(index: int) -> str:
-        row = customer_dataframe.loc[index]
-
-        company_name = row["Company Name"]
-        tax_id = row["Tax ID"]
-        excel_row = row["Excel Row"]
-
-        tax_text = tax_id if tax_id else "Không có MST"
-
-        return (
-            f"{company_name} | MST: {tax_text} | "
-            f"Dòng Excel: {excel_row}"
-        )
-
-    selected_index = st.selectbox(
-        "Chọn customer",
-        options=customer_indexes,
-        format_func=format_customer_option,
-        key="warehouse_selected_customer",
-    )
-
-    selected_customer = customer_dataframe.loc[
-        selected_index
-    ].to_dict()
-
-    st.markdown("#### Thông tin sẽ điền vào file Word")
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-        st.text_input(
-            "Tên Bên A",
-            value=selected_customer["Company Name"],
-            disabled=True,
-        )
-
-        st.text_input(
-            "Mã số thuế",
-            value=selected_customer["Tax ID"],
-            disabled=True,
-        )
-
-    with col2:
-        st.text_input(
-            "Số điện thoại",
-            value=selected_customer["Phone"],
-            disabled=True,
-        )
-
-        st.text_area(
-            "Địa chỉ",
-            value=selected_customer[
-                "Vietnamese Full Address"
-            ],
-            disabled=True,
-            height=100,
-        )
-
-    with st.expander("Xem dòng dữ liệu đã chọn"):
-        st.dataframe(
-            pd.DataFrame(
-                [
-                    {
-                        "Tên Bên A": selected_customer[
-                            "Company Name"
-                        ],
-                        "Mã số thuế": selected_customer[
-                            "Tax ID"
-                        ],
-                        "Số điện thoại": selected_customer[
-                            "Phone"
-                        ],
-                        "Địa chỉ": selected_customer[
-                            "Vietnamese Full Address"
-                        ],
-                        "Dòng Excel": selected_customer[
-                            "Excel Row"
-                        ],
-                    }
-                ]
-            ),
-            use_container_width=True,
-            hide_index=True,
-        )
-
-    st.markdown("### 3. Chọn file Word mẫu")
-
-    default_template_bytes = load_default_template()
-
-    if default_template_bytes is not None:
-        st.success(
-            "Đã tìm thấy file Word mẫu mặc định: "
-            f"{DEFAULT_TEMPLATE_PATH}"
-        )
-
-        use_uploaded_template = st.checkbox(
-            "Upload file Word mẫu khác",
-            value=False,
-            key="warehouse_use_custom_template",
-        )
+    st.markdown("### 3. Thông tin kho")
+    warehouses = get_warehouses(data, customer_key)
+    manual = warehouses.empty
+    if manual:
+        st.warning("Customer chưa có thông tin kho trong Excel. Vui lòng nhập thủ công hoặc cập nhật Excel.")
+        warehouse_name = st.text_input("Tên kho", key=f"wh_name_{customer_widget_key}")
+        warehouse_address = st.text_area("Địa chỉ kho", key=f"wh_address_{customer_widget_key}")
+        area_input = st.text_input("Diện tích kho (m²)", key=f"wh_area_{customer_widget_key}")
+        warehouse_row = None
     else:
-        use_uploaded_template = True
+        def format_warehouse(index):
+            row = warehouses.loc[index]
+            return f"{row['Warehouse'] or 'Kho'} | {row['English Address State'] or 'Chưa có địa chỉ'} | {row['Area (m2)'] or '?'} m²"
+        warehouse_row = st.selectbox("Chọn kho", warehouses.index.tolist(), format_func=format_warehouse,
+                                     key=f"wh_selected_{customer_widget_key}")
+        selected = warehouses.loc[warehouse_row]
+        warehouse_name = selected["Warehouse"]
+        col1, col2 = st.columns([2, 1])
+        with col1:
+            warehouse_address = selected["English Address State"]
+            st.text_area("Địa chỉ kho", value=warehouse_address, disabled=True, height=100)
+        with col2:
+            area_input = selected["Area (m2)"]
+            st.text_input("Diện tích kho (m²)", value=area_input, disabled=True)
+        with st.expander("Xem dòng kho trong Excel"):
+            st.dataframe(warehouses.loc[[warehouse_row], WAREHOUSE_COLUMNS + ["Excel Row"]],
+                         hide_index=True, use_container_width=True)
+        if not warehouse_address or not area_input:
+            st.warning("Kho được chọn thiếu địa chỉ hoặc diện tích. Cập nhật dữ liệu Excel trước khi xuất Word.")
 
-        st.warning(
-            "Không tìm thấy file Word mẫu mặc định tại "
-            f"'{DEFAULT_TEMPLATE_PATH}'. "
-            "Vui lòng upload file Word mẫu."
-        )
+    st.markdown("### 4. Thông tin hợp đồng và thời hạn")
+    left, right = st.columns(2)
+    with left:
+        commodity = st.selectbox("Mặt hàng", list(COMMODITIES),
+                                 format_func=lambda x: f"{x}: {COMMODITIES[x]}",
+                                 index=None, placeholder="Chọn mặt hàng", key="warehouse_commodity")
+        quantity_input = st.text_input("Số lượng (tấn)", placeholder="Ví dụ: 3000", key="warehouse_quantity")
+        contract_no = st.text_input("Số hợp đồng", placeholder="SC624041",
+                                    key="warehouse_contract_no", on_change=uppercase_contract).strip().upper()
+        contract_date = st.date_input("Ngày hợp đồng", value=None, format="DD/MM/YYYY",
+                                      key="warehouse_contract_date")
+    with right:
+        borrow_days = int(st.number_input("Thời hạn mượn (ngày)", min_value=1, max_value=3650,
+                                          value=10, step=1, key="warehouse_borrow_days"))
+        start_date = st.date_input("Ngày bắt đầu mượn", value=None, format="DD/MM/YYYY",
+                                   key="warehouse_start_date")
+        end_date = start_date + timedelta(days=borrow_days) if start_date else None
+        st.text_input("Ngày kết thúc (tự động)", value=format_date(end_date) if end_date else "", disabled=True)
+        handover_date = st.date_input("Ngày nhận bàn giao kho", value=None, format="DD/MM/YYYY",
+                                      key="warehouse_handover_date")
+    st.caption("Ngày kết thúc = ngày bắt đầu + số ngày mượn (theo ví dụ 07/12 + 10 ngày = 17/12).")
 
-    uploaded_template = None
-
-    if use_uploaded_template:
-        uploaded_template = st.file_uploader(
-            "Upload file Word mẫu",
-            type=["docx"],
-            key="warehouse_word_template",
-            help=(
-                "File Word cần chứa các placeholder: "
-                "{{COMPANY_NAME}}, {{TAX_ID}}, "
-                "{{PHONE}}, {{ADDRESS}}."
-            ),
-        )
-
-    if use_uploaded_template:
-        if uploaded_template is None:
-            st.warning("Vui lòng upload file Word mẫu.")
+    st.markdown("### 5. Chọn file Word mẫu")
+    default_template_bytes = load_default_template()
+    if default_template_bytes is not None:
+        st.success(f"Đã tìm thấy file mẫu: {DEFAULT_TEMPLATE_PATH}")
+        use_uploaded = st.checkbox("Upload file Word mẫu khác", key="warehouse_use_custom_template")
+    else:
+        use_uploaded = True
+    if use_uploaded:
+        uploaded = st.file_uploader("Upload file Word mẫu", type=["docx"], key="warehouse_word_template")
+        if not uploaded:
+            st.warning("Vui lòng upload file Word mẫu đã có placeholder.")
             return
-
-        template_bytes = uploaded_template.getvalue()
+        template_bytes = uploaded.getvalue()
     else:
         template_bytes = default_template_bytes
+    with st.expander("Danh sách placeholder cần có trong Word mẫu"):
+        st.code("  ".join("{{" + p + "}}" for p in PLACEHOLDERS), language=None)
+        st.caption("QUANTITY, COMMODITY, CONTRACT_NO và CONTRACT_DATE phải có ở Điều 2.3 và 5.1.")
 
-    st.markdown("### 4. Xuất file Word")
-
-    if st.button(
-        "Tạo thỏa thuận mượn kho",
-        type="primary",
-        use_container_width=True,
-        key="warehouse_generate_document",
-    ):
+    st.markdown("### 6. Xuất file Word")
+    # Chỉ hiện bản tải xuống tương ứng với thông tin hiện tại.
+    raw_signature = repr((master_key, customer_key, warehouse_row, warehouse_name,
+                         warehouse_address, area_input, commodity, quantity_input, contract_no,
+                         contract_date, borrow_days, start_date, handover_date))
+    signature = sha256(raw_signature.encode() + template_bytes).hexdigest()
+    if st.button("Tạo thỏa thuận mượn kho", type="primary", use_container_width=True,
+                 key="warehouse_generate_document"):
+        st.session_state.pop("warehouse_output", None)
         try:
-            output_bytes = generate_warehouse_agreement(
-                template_bytes=template_bytes,
-                customer=selected_customer,
-            )
-
-            company_filename = safe_filename(
-                selected_customer["Company Name"]
-            )
-
-            output_filename = (
-                f"Thoa_thuan_muon_kho_{company_filename}.docx"
-            )
-
-            # Lưu vào session_state để nút download không mất
-            # khi Streamlit rerun.
-            st.session_state[
-                "warehouse_output_bytes"
-            ] = output_bytes
-
-            st.session_state[
-                "warehouse_output_filename"
-            ] = output_filename
-
+            if not warehouse_address.strip():
+                raise ValueError("Vui lòng cung cấp địa chỉ kho.")
+            if not commodity:
+                raise ValueError("Vui lòng chọn mặt hàng.")
+            if not re.fullmatch(r"[A-Z0-9][A-Z0-9/-]*", contract_no):
+                raise ValueError("Vui lòng nhập số hợp đồng hợp lệ, ví dụ SC624041.")
+            if not all((contract_date, start_date, handover_date)):
+                raise ValueError("Vui lòng nhập ngày hợp đồng, ngày bắt đầu và ngày nhận bàn giao.")
+            agreement = {
+                "warehouse_name": warehouse_name, "warehouse_address": warehouse_address.strip(),
+                "warehouse_area": positive_decimal(area_input, "Diện tích kho"),
+                "commodity": commodity, "quantity": positive_decimal(quantity_input, "Số lượng"),
+                "contract_no": contract_no, "contract_date": contract_date,
+                "borrow_days": borrow_days, "start_date": start_date, "handover_date": handover_date,
+            }
+            output = generate_warehouse_agreement(template_bytes, customer, agreement)
+            filename = f"Thoa_thuan_muon_kho_{safe_filename(customer['Company Name'])}_{safe_filename(contract_no)}.docx"
+            st.session_state["warehouse_output"] = (signature, output, filename)
             st.success("Đã tạo file Word thành công.")
-
+        except ValueError as error:
+            st.error(str(error))
         except Exception as error:
-            st.error(
-                "Không thể tạo file Word. "
-                "Vui lòng kiểm tra lại file Word mẫu."
-            )
+            st.error(f"Không thể tạo file Word: {error}")
+    saved = st.session_state.get("warehouse_output")
+    if saved and saved[0] == signature:
+        st.download_button("Tải file Word đã điền", data=saved[1], file_name=saved[2],
+                           mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                           use_container_width=True, key="warehouse_download_document")
 
-            with st.expander("Xem chi tiết lỗi"):
-                st.exception(error)
 
-    output_bytes = st.session_state.get(
-        "warehouse_output_bytes"
-    )
-
-    output_filename = st.session_state.get(
-        "warehouse_output_filename"
-    )
-
-    if output_bytes and output_filename:
-        st.download_button(
-            label="Tải file Word đã điền",
-            data=output_bytes,
-            file_name=output_filename,
-            mime=(
-                "application/vnd.openxmlformats-officedocument."
-                "wordprocessingml.document"
-            ),
-            use_container_width=True,
-            key="warehouse_download_document",
-        )
+# Chạy trực tiếp hoặc import show() từ app.py hiện có.
+if __name__ == "__main__":
+    show()

@@ -19,9 +19,9 @@ CUSTOMER_COLUMNS = [
 WAREHOUSE_COLUMNS = ["Warehouse", "English Address State", "Area (m2)"]
 REQUIRED_COLUMNS = CUSTOMER_COLUMNS + WAREHOUSE_COLUMNS
 COMMODITIES = {
-    "SBM": "Khô dầu đậu nành",
-    "Corn": "Bắp hạt xá",
-    "Wheat": "Lúa mì",
+    "SBM": "khô dầu đậu tương (dạng bột, thô)",
+    "Corn": "Ngô hạt",
+    "Wheat": "Hạt lúa mì",
     "CGM": "Bột gluten ngô",
     "Canola Meal": "Khô dầu hạt cải",
 }

@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from io import BytesIO
@@ -29,7 +29,7 @@ PLACEHOLDERS = [
     "COMPANY_NAME", "TAX_ID", "PHONE", "ADDRESS",
     "WAREHOUSE_ADDRESS", "WAREHOUSE_AREA", "BORROW_DAYS",
     "BORROW_DAYS_TEXT", "START_DATE", "END_DATE", "HANDOVER_DATE",
-    "QUANTITY", "COMMODITY", "CONTRACT_NO", "CONTRACT_DATE"
+    "QUANTITY", "COMMODITY", "CONTRACT_NO", "CONTRACT_DATE", "AGREEMENT_DATE"
 ]
 REPEATED_FIELDS = ["QUANTITY", "COMMODITY", "CONTRACT_NO", "CONTRACT_DATE"]
 
@@ -202,8 +202,17 @@ def replace_placeholders_in_paragraph(paragraph, replacements):
             runs[last].text = runs[last].text[right:]
 
 
-def make_replacements(customer, agreement):
+def current_vietnam_date():
+    """Ngày hiện tại theo múi giờ Việt Nam, kể cả khi host chạy UTC."""
+    return datetime.now(timezone(timedelta(hours=7))).date()
+
+
+def make_replacements(customer, agreement, agreement_date=None):
+    agreement_date = agreement_date or current_vietnam_date()
     return {
+        "{{AGREEMENT_DATE}}": (
+            f"ngày {agreement_date.day:02d} tháng {agreement_date.month:02d} năm {agreement_date.year}"
+        ),
         "{{COMPANY_NAME}}": clean_text(customer.get("Company Name")),
         "{{TAX_ID}}": clean_text(customer.get("Tax ID")),
         "{{PHONE}}": clean_text(customer.get("Phone")),
@@ -223,9 +232,9 @@ def make_replacements(customer, agreement):
     }
 
 
-def generate_warehouse_agreement(template_bytes, customer, agreement):
+def generate_warehouse_agreement(template_bytes, customer, agreement, agreement_date=None):
     document = Document(BytesIO(template_bytes))
-    replacements = make_replacements(customer, agreement)
+    replacements = make_replacements(customer, agreement, agreement_date)
     paragraphs = list(iter_document_paragraphs(document))
     text = "\n".join("".join(r.text for r in p.runs) for p in paragraphs)
     missing = ["{{" + name + "}}" for name in PLACEHOLDERS if "{{" + name + "}}" not in text]
@@ -376,7 +385,8 @@ def show():
 
     st.markdown("### 6. Xuất file Word")
     # Chỉ hiện bản tải xuống tương ứng với thông tin hiện tại.
-    raw_signature = repr((master_key, customer_key, warehouse_row, warehouse_name,
+    agreement_date = current_vietnam_date()
+    raw_signature = repr((agreement_date, master_key, customer_key, warehouse_row, warehouse_name,
                          warehouse_address, area_input, commodity, quantity_input, contract_no,
                          contract_date, borrow_days, start_date, handover_date))
     signature = sha256(raw_signature.encode() + template_bytes).hexdigest()
@@ -399,7 +409,7 @@ def show():
                 "contract_no": contract_no, "contract_date": contract_date,
                 "borrow_days": borrow_days, "start_date": start_date, "handover_date": handover_date,
             }
-            output = generate_warehouse_agreement(template_bytes, customer, agreement)
+            output = generate_warehouse_agreement(template_bytes, customer, agreement, agreement_date)
             filename = f"Thoa_thuan_muon_kho_{safe_filename(customer['Company Name'])}_{safe_filename(contract_no)}.docx"
             st.session_state["warehouse_output"] = (signature, output, filename)
             st.success("Đã tạo file Word thành công.")
